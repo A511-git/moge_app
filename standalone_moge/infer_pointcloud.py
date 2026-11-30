@@ -1,19 +1,21 @@
 #!/usr/bin/env python3
-"""Write one RGB point cloud for each perspective photo.
+"""Write one point cloud for each perspective photo.
 
 MoGe predicts the camera-space points of that photo. Photos are not fused
 with each other, and a panorama is not split into faces.
 
-Passing a folder keeps that folder's name and every subfolder::
+Each photo always writes ``<stem>.npy`` (float32 Nx3). ``--ply`` also writes
+``<stem>.ply`` with RGB. Passing a folder keeps that folder's name and every
+subfolder::
 
     input:  /photos/img_1.jpg
             /photos/img_2.jpg
             /photos/folder/img.jpg
-    output: /output/photos/img_1.ply
-            /output/photos/img_2.ply
-            /output/photos/folder/img.ply
+    output: /output/photos/img_1.npy
+            /output/photos/img_2.npy
+            /output/photos/folder/img.npy
 
-Passing one image writes ``<output>/<stem>.ply``.
+Passing one image writes ``<output>/<stem>.npy``.
 """
 
 from __future__ import annotations
@@ -57,8 +59,8 @@ def discover_images(input_path: Path) -> List[Path]:
     return sorted(images)
 
 
-def pointcloud_output_path(input_path: Path, image_path: Path, output_root: Path) -> Path:
-    """Mirror ``image_path`` under ``output_root``, with a ``.ply`` suffix.
+def pointcloud_output_path(input_path: Path, image_path: Path, output_root: Path, suffix: str) -> Path:
+    """Mirror ``image_path`` under ``output_root``, with ``suffix`` in place of the image extension.
 
     A directory input keeps its own folder name, then the relative path inside
     it. A file input keeps only the file stem.
@@ -67,8 +69,8 @@ def pointcloud_output_path(input_path: Path, image_path: Path, output_root: Path
     image_resolved = image_path.resolve()
     if input_resolved.is_dir():
         relative = image_resolved.relative_to(input_resolved)
-        return output_root / input_resolved.name / relative.with_suffix(".ply")
-    return output_root / f"{image_resolved.stem}.ply"
+        return output_root / input_resolved.name / relative.with_suffix(suffix)
+    return output_root / f"{image_resolved.stem}{suffix}"
 
 
 def _load_rgb(image_path: Path, resize_to: Optional[int]) -> np.ndarray:
@@ -179,7 +181,7 @@ def _resolve_checkpoint(
     return model_key, pretrained_model_name_or_path
 
 
-@click.command(help="Write one pointcloud .ply per perspective photo, keeping the input folder tree.")
+@click.command(help="Write one point cloud .npy per perspective photo. --ply also writes the RGB .ply.")
 @click.option("--input", "-i", "input_path", required=True, type=click.Path(exists=True, path_type=Path), help="One perspective image, or a folder of them.")
 @click.option("--output", "-o", "output_path", type=click.Path(path_type=Path), default="./output", show_default=True, help="Root folder. The input folder name is created inside it.")
 @click.option("--model", "-m", "model_name", type=click.Choice(["vitl", "vitg", "moge-3-vitl", "moge-3-vitg"]), default="vitl", show_default=True)
@@ -195,6 +197,7 @@ def _resolve_checkpoint(
 @click.option("--min_depth", type=float, default=0.1, show_default=True, help="Drop points closer than this, in meters.")
 @click.option("--max_depth", type=float, default=None, help="Drop points farther than this, in meters. Default keeps every valid point.")
 @click.option("--voxel_size", type=float, default=0.0, show_default=True, help="Voxel size in meters. 0 keeps every point.")
+@click.option("--ply", "save_ply", is_flag=True, help="Also write <filename>.ply. Without this flag only <filename>.npy is saved.")
 def main(
     input_path: Path,
     output_path: Path,
@@ -211,6 +214,7 @@ def main(
     min_depth: float,
     max_depth: Optional[float],
     voxel_size: float,
+    save_ply: bool,
 ) -> None:
     if not (0 <= resolution_level <= 9):
         raise click.BadParameter("resolution_level must be between 0 and 9")
@@ -243,10 +247,11 @@ def main(
     written: dict[Path, Path] = {}
     print(f"[ply] {len(images)} perspective image(s) -> {output_path}")
     for index, image_path in enumerate(images, start=1):
-        destination = pointcloud_output_path(input_path, image_path, output_path)
-        if destination in written:
+        npy_path = pointcloud_output_path(input_path, image_path, output_path, ".npy")
+        ply_path = pointcloud_output_path(input_path, image_path, output_path, ".ply")
+        if npy_path in written:
             raise click.ClickException(
-                f"{image_path} and {written[destination]} both write {destination}"
+                f"{image_path} and {written[npy_path]} both write {npy_path}"
             )
         print(f"[ply] ({index}/{len(images)}) {image_path}")
         rgb = _load_rgb(image_path, resize_to)
@@ -263,9 +268,13 @@ def main(
             max_depth,
             voxel_size,
         )
-        write_rgb_ply(destination, points, colors)
-        written[destination] = image_path
-        print(f"[ply] Wrote {destination} ({len(points)} points)")
+        npy_path.parent.mkdir(parents=True, exist_ok=True)
+        np.save(npy_path, np.asarray(points, dtype=np.float32))
+        written[npy_path] = image_path
+        print(f"[ply] Wrote {npy_path} ({len(points)} points)")
+        if save_ply:
+            write_rgb_ply(ply_path, points, colors)
+            print(f"[ply] Wrote {ply_path} ({len(points)} points)")
 
     print(f"[ply] Finished {len(written)} point cloud(s) in {output_path}")
 
