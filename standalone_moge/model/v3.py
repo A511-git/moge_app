@@ -117,7 +117,7 @@ class MoGeModel(nn.Module):
         Load a model from a local checkpoint file or Hugging Face repository.
 
         ### Parameters:
-        - `pretrained_model_name_or_path`: path to checkpoint file or HF repo ID (e.g. Ruicheng/moge-3-vitl, Ruicheng/moge-3-vitg).
+        - `pretrained_model_name_or_path`: path to checkpoint file or HF repo ID (e.g. microsoft/moge-3-vitl, microsoft/moge-3-vitg).
         - `model_kwargs`: additional keyword arguments to override parameters in checkpoint.
         - `hf_kwargs`: additional keyword arguments passed to `hf_hub_download`. Ignored for local paths.
 

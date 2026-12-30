@@ -7,8 +7,8 @@ import shutil
 
 # MoGe-3 Official Models
 MODELS = {
-    "vitl": ("Ruicheng/moge-3-vitl", "moge-3-vitl.pt", "370M"),
-    "vitg": ("Ruicheng/moge-3-vitg", "moge-3-vitg.pt", "1.25B"),
+    "vitl": ("microsoft/moge-3-vitl", "moge-3-vitl.pt", "370M"),
+    "vitg": ("microsoft/moge-3-vitg", "moge-3-vitg.pt", "1.25B"),
 }
 
 ALIASES = {

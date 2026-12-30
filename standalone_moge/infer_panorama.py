@@ -68,7 +68,7 @@ except ImportError:
 @click.option('--input', '-i', 'input_path', type=click.Path(exists=True), required=True, help='Input panorama image or folder path (JPG/PNG). [REQUIRED via CLI]')
 @click.option('--output', '-o', 'output_path', type=click.Path(), envvar='MOGE_OUTPUT', default='./output', show_default=True, help='Output directory for generated artifacts. [env: MOGE_OUTPUT]')
 @click.option('--model', '-m', 'model_name', type=click.Choice(['vitl', 'vitg', 'moge-3-vitl', 'moge-3-vitg']), envvar='MOGE_MODEL', default='vitl', show_default=True, help='MoGe-3 model variant: "vitl" (370M) or "vitg" (1.25B). [env: MOGE_MODEL]')
-@click.option('--pretrained', 'pretrained_model_name_or_path', type=str, envvar='MOGE_PRETRAINED', default=None, help='Custom model path or HuggingFace repo (e.g. /checkpoints/moge-3-vitl.pt or Ruicheng/moge-3-vitg). [env: MOGE_PRETRAINED]')
+@click.option('--pretrained', 'pretrained_model_name_or_path', type=str, envvar='MOGE_PRETRAINED', default=None, help='Custom model path or HuggingFace repo (e.g. /checkpoints/moge-3-vitl.pt or microsoft/moge-3-vitg). [env: MOGE_PRETRAINED]')
 @click.option('--checkpoint_dir', 'checkpoint_dir', type=click.Path(), envvar='CHECKPOINT_DIR', default=None, help='Directory where model checkpoints are stored and auto-downloaded. [env: CHECKPOINT_DIR]')
 @click.option('--device', 'device_name', type=str, envvar='MOGE_DEVICE', default='cuda', show_default=True, help='Device (e.g. "cuda", "cuda:0", "cpu"). [env: MOGE_DEVICE]')
 @click.option('--fp16', 'use_fp16', is_flag=True, envvar='MOGE_FP16', help='Use FP16 precision for faster inference. [env: MOGE_FP16]')
