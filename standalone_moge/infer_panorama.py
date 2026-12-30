@@ -163,414 +163,411 @@ def main(
     print(f"[MoGe CLI] Loading MoGe-3 ({model_key.upper()} - {model_params}) from '{pretrained_model_name_or_path}' on {device} (fp16={use_fp16})...")
     model = MoGeModel.from_pretrained(pretrained_model_name_or_path).to(device).eval()
 
-    print(f"[MoGe CLI] Processing {len(image_paths)} image(s) for 5 runs...")
-    for run_idx in range(5):
-        print(f"\n[MoGe CLI] --- Starting Run {run_idx + 1}/5 ---")
+    print(f"[MoGe CLI] Processing {len(image_paths)} image(s)...")
+    for image_path in tqdm(image_paths, desc="Total Panoramas", disable=len(image_paths) <= 1):
+        run_start_time = time.time()
+        image_bgr = cv2.imread(str(image_path))
 
-        for image_path in tqdm(image_paths, desc=f"Total Panoramas (Run {run_idx+1})", disable=len(image_paths) <= 1):
-            run_start_time = time.time()
-            image_bgr = cv2.imread(str(image_path))
+        if image_bgr is None:
 
-            if image_bgr is None:
+            print(f"[WARNING] Skipping unreadable image: {image_path}")
 
-                print(f"[WARNING] Skipping unreadable image: {image_path}")
-
-                continue
+            continue
 
 
-            image_rgb = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB)
+        image_rgb = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB)
 
-            orig_height, orig_width = image_rgb.shape[:2]
+        orig_height, orig_width = image_rgb.shape[:2]
 
-            image = image_rgb.copy()
-
-
-            # Handle optional resize
-
-            target_height, target_width = orig_height, orig_width
-
-            if resize_to is not None and (orig_height > resize_to or orig_width > resize_to):
-
-                target_height = min(resize_to, int(resize_to * orig_height / orig_width))
-
-                target_width = min(resize_to, int(resize_to * orig_width / orig_height))
-
-                image = cv2.resize(image, (target_width, target_height), interpolation=cv2.INTER_AREA)
+        image = image_rgb.copy()
 
 
-            # Output folder per image
+        # Handle optional resize
 
-            if input_p.is_dir():
+        target_height, target_width = orig_height, orig_width
 
-                rel_parent = image_path.relative_to(input_p).parent
+        if resize_to is not None and (orig_height > resize_to or orig_width > resize_to):
 
-                save_path = Path(output_path, rel_parent, image_path.stem)
+            target_height = min(resize_to, int(resize_to * orig_height / orig_width))
 
-            else:
+            target_width = min(resize_to, int(resize_to * orig_width / orig_height))
 
-                save_path = Path(output_path, image_path.stem)
-
-            save_path.mkdir(exist_ok=True, parents=True)
+            image = cv2.resize(image, (target_width, target_height), interpolation=cv2.INTER_AREA)
 
 
-            t0 = time.time()
-            # 1. Split equirectangular panorama into perspective views
+        # Output folder per image
 
-            splitted_extrinsics, splitted_intrinsics = get_panorama_cameras()
+        if input_p.is_dir():
 
-            splitted_images = split_panorama_image(image, splitted_extrinsics, splitted_intrinsics, split_resolution)
+            rel_parent = image_path.relative_to(input_p).parent
+
+            save_path = Path(output_path, rel_parent, image_path.stem)
+
+        else:
+
+            save_path = Path(output_path, image_path.stem)
+
+        save_path.mkdir(exist_ok=True, parents=True)
 
 
-            t1 = time.time()
-            print(f"[Timing] Split panorama: {t1 - t0:.3f}s")
-            # 2. Infer views
+        t0 = time.time()
+        # 1. Split equirectangular panorama into perspective views
 
-            splitted_distance_maps, splitted_masks = [], []
+        splitted_extrinsics, splitted_intrinsics = get_panorama_cameras()
+
+        splitted_images = split_panorama_image(image, splitted_extrinsics, splitted_intrinsics, split_resolution)
+
+
+        t1 = time.time()
+        print(f"[Timing] Split panorama: {t1 - t0:.3f}s")
+        # 2. Infer views
+
+        splitted_distance_maps, splitted_masks = [], []
+
+        if save_debug:
+
+            splitted_depth_maps, splitted_points_maps, splitted_normal_maps = [], [], []
+
+
+        for i in trange(0, len(splitted_images), batch_size, desc="Inferring views", leave=False, disable=len(splitted_images) <= batch_size):
+
+            batch_slice = splitted_images[i:i + batch_size]
+
+            image_tensor = torch.tensor(
+
+                np.stack(batch_slice) / 255.0,
+
+                dtype=torch.float32,
+
+                device=device
+
+            ).permute(0, 3, 1, 2)
+
+
+            fov_x, _ = np.rad2deg(utils3d.np.intrinsics_to_fov(np.array(splitted_intrinsics[i:i + batch_size])))
+
+            fov_x_tensor = torch.tensor(fov_x, dtype=torch.float32, device=device)
+
+
+            infer_kwargs = {
+
+                'fov_x': fov_x_tensor,
+
+                'resolution_level': resolution_level,
+
+                'apply_mask': False,
+
+                'refine_steps': refine_steps,
+
+                'use_fp16': use_fp16,
+
+            }
+
+            if num_tokens is not None:
+
+                infer_kwargs['num_tokens'] = num_tokens
+
+
+            with torch.no_grad():
+
+                output = model.infer(image_tensor, **infer_kwargs)
+
+
+            distance_map = output['points'].norm(dim=-1).cpu().numpy()
+
+            mask = output['mask'].cpu().numpy()
+
+            splitted_distance_maps.extend(list(distance_map))
+
+            splitted_masks.extend(list(mask))
+
 
             if save_debug:
 
-                splitted_depth_maps, splitted_points_maps, splitted_normal_maps = [], [], []
+                splitted_depth_maps.extend(list(output['depth'].cpu().numpy()))
+
+                splitted_points_maps.extend(list(output['points'].cpu().numpy()))
+
+                if 'normal' in output and output['normal'] is not None:
+
+                    splitted_normal_maps.extend(list(output['normal'].cpu().numpy()))
 
 
-            for i in trange(0, len(splitted_images), batch_size, desc="Inferring views", leave=False, disable=len(splitted_images) <= batch_size):
+        # Save splitted views if requested in debug mode
 
-                batch_slice = splitted_images[i:i + batch_size]
+        if save_debug:
 
-                image_tensor = torch.tensor(
+            splitted_dir = save_path / 'splitted'
 
-                    np.stack(batch_slice) / 255.0,
+            splitted_dir.mkdir(exist_ok=True, parents=True)
 
-                    dtype=torch.float32,
+            cameras_meta = []
 
-                    device=device
+            for i in range(len(splitted_images)):
 
-                ).permute(0, 3, 1, 2)
+                cv2.imwrite(str(splitted_dir / f'{i:02d}.jpg'), cv2.cvtColor(splitted_images[i], cv2.COLOR_RGB2BGR))
+
+                cv2.imwrite(str(splitted_dir / f'{i:02d}_mask.png'), (splitted_masks[i] * 255).astype(np.uint8))
+
+                cv2.imwrite(str(splitted_dir / f'{i:02d}_depth.exr'), splitted_depth_maps[i], [cv2.IMWRITE_EXR_TYPE, cv2.IMWRITE_EXR_TYPE_FLOAT])
+
+                cv2.imwrite(str(splitted_dir / f'{i:02d}_depth_vis.png'), cv2.cvtColor(colorize_depth(splitted_depth_maps[i], splitted_masks[i]), cv2.COLOR_RGB2BGR))
+
+                cv2.imwrite(str(splitted_dir / f'{i:02d}_distance.exr'), splitted_distance_maps[i], [cv2.IMWRITE_EXR_TYPE, cv2.IMWRITE_EXR_TYPE_FLOAT])
+
+                cv2.imwrite(str(splitted_dir / f'{i:02d}_distance_vis.png'), cv2.cvtColor(colorize_depth(splitted_distance_maps[i], splitted_masks[i]), cv2.COLOR_RGB2BGR))
+
+                cv2.imwrite(str(splitted_dir / f'{i:02d}_points.exr'), splitted_points_maps[i], [cv2.IMWRITE_EXR_TYPE, cv2.IMWRITE_EXR_TYPE_FLOAT])
+
+                if len(splitted_normal_maps) > i:
+
+                    cv2.imwrite(str(splitted_dir / f'{i:02d}_normal.png'), cv2.cvtColor(colorize_normal(splitted_normal_maps[i], splitted_masks[i]), cv2.COLOR_RGB2BGR))
 
 
-                fov_x, _ = np.rad2deg(utils3d.np.intrinsics_to_fov(np.array(splitted_intrinsics[i:i + batch_size])))
+                fov_xi, fov_yi = np.rad2deg(utils3d.np.intrinsics_to_fov(splitted_intrinsics[i]))
 
-                fov_x_tensor = torch.tensor(fov_x, dtype=torch.float32, device=device)
+                cam_info = {
 
+                    'index': i,
 
-                infer_kwargs = {
+                    'image': f'{i:02d}.jpg',
 
-                    'fov_x': fov_x_tensor,
+                    'fov_x': round(float(fov_xi), 2),
 
-                    'resolution_level': resolution_level,
+                    'fov_y': round(float(fov_yi), 2),
 
-                    'apply_mask': False,
+                    'intrinsics': splitted_intrinsics[i].tolist(),
 
-                    'refine_steps': refine_steps,
-
-                    'use_fp16': use_fp16,
+                    'extrinsics': splitted_extrinsics[i].tolist(),
 
                 }
 
-                if num_tokens is not None:
+                cameras_meta.append(cam_info)
 
-                    infer_kwargs['num_tokens'] = num_tokens
+                with open(splitted_dir / f'{i:02d}_camera.json', 'w') as f:
 
-
-                with torch.no_grad():
-
-                    output = model.infer(image_tensor, **infer_kwargs)
+                    json.dump(cam_info, f, indent=2)
 
 
-                distance_map = output['points'].norm(dim=-1).cpu().numpy()
+            with open(splitted_dir / 'cameras.json', 'w') as f:
 
-                mask = output['mask'].cpu().numpy()
-
-                splitted_distance_maps.extend(list(distance_map))
-
-                splitted_masks.extend(list(mask))
+                json.dump({'views': cameras_meta}, f, indent=2)
 
 
-                if save_debug:
+        t2 = time.time()
+        print(f"[Timing] Infer views: {t2 - t1:.3f}s")
+        # 3. Merge panoramic depth using sparse linear solver
 
-                    splitted_depth_maps.extend(list(output['depth'].cpu().numpy()))
+        merging_width, merging_height = min(1920, target_width), min(960, target_height)
+        panorama_depth, panorama_mask = merge_panorama_depth(
+            merging_width,
+            merging_height,
+            splitted_distance_maps,
+            splitted_masks,
+            splitted_extrinsics,
+            splitted_intrinsics,
+            device=device,
+            return_torch=(device.type == 'cuda')
+        )
 
-                    splitted_points_maps.extend(list(output['points'].cpu().numpy()))
+        t3 = time.time()
+        print(f"[Timing] Merge panorama: {t3 - t2:.3f}s")
+        # 4. Upscale back to EXACT original input image dimensions
+        is_torch = isinstance(panorama_depth, torch.Tensor)
 
-                    if 'normal' in output and output['normal'] is not None:
+        if is_torch:
+            if panorama_depth.shape[:2] != (target_height, target_width):
+                panorama_depth = F.interpolate(
+                    panorama_depth.unsqueeze(0).unsqueeze(0),
+                    size=(target_height, target_width),
+                    mode='bilinear',
+                    align_corners=False
+                ).squeeze(0).squeeze(0)
+                panorama_mask = F.interpolate(
+                    panorama_mask.float().unsqueeze(0).unsqueeze(0),
+                    size=(target_height, target_width),
+                    mode='nearest'
+                ).squeeze(0).squeeze(0) > 0.5
+        else:
+            panorama_depth = panorama_depth.astype(np.float32)
+            if panorama_depth.shape[:2] != (target_height, target_width):
+                panorama_depth = cv2.resize(panorama_depth, (target_width, target_height), interpolation=cv2.INTER_LINEAR)
+                panorama_mask = cv2.resize(panorama_mask.astype(np.uint8), (target_width, target_height), interpolation=cv2.INTER_NEAREST) > 0
 
-                        splitted_normal_maps.extend(list(output['normal'].cpu().numpy()))
+        # Compute 3D coordinate points only if requested for points.npy or visual maps
+        points = None
+        if save_points_npy or save_maps_:
+            if is_torch:
+                directions = spherical_uv_to_directions_torch(target_height, target_width, device=device)
+                points = panorama_depth.unsqueeze(-1) * directions
+                del directions
+            else:
+                uv = utils3d.np.uv_map(target_height, target_width)
+                directions = spherical_uv_to_directions(uv)
+                points = panorama_depth[:, :, None] * directions
 
+        # Track generated file paths
+        npy_files = {}
+        map_files = {}
+        debug_files = {}
 
-            # Save splitted views if requested in debug mode
+        # Write primary depth.npy
+        if save_depth_npy:
+            depth_npy_p = save_path / 'depth.npy'
+            np_depth = panorama_depth.detach().cpu().numpy().astype(np.float32) if is_torch else panorama_depth.astype(np.float32)
+            np.save(str(depth_npy_p), np_depth)
+            npy_files['depth.npy'] = str(depth_npy_p.resolve())
 
-            if save_debug:
+        if save_points_npy:
+            points_npy_p = save_path / 'points.npy'
+            np_points = points.detach().cpu().numpy().astype(np.float32) if is_torch else points.astype(np.float32)
+            np.save(str(points_npy_p), np_points)
+            npy_files['points.npy'] = str(points_npy_p.resolve())
 
-                splitted_dir = save_path / 'splitted'
+        # Write optional visual maps
+        if save_maps_:
+            img_p = save_path / 'image.jpg'
+            cv2.imwrite(str(img_p), cv2.cvtColor(image, cv2.COLOR_RGB2BGR))
+            map_files['image.jpg'] = str(img_p.resolve())
 
-                splitted_dir.mkdir(exist_ok=True, parents=True)
-
-                cameras_meta = []
-
-                for i in range(len(splitted_images)):
-
-                    cv2.imwrite(str(splitted_dir / f'{i:02d}.jpg'), cv2.cvtColor(splitted_images[i], cv2.COLOR_RGB2BGR))
-
-                    cv2.imwrite(str(splitted_dir / f'{i:02d}_mask.png'), (splitted_masks[i] * 255).astype(np.uint8))
-
-                    cv2.imwrite(str(splitted_dir / f'{i:02d}_depth.exr'), splitted_depth_maps[i], [cv2.IMWRITE_EXR_TYPE, cv2.IMWRITE_EXR_TYPE_FLOAT])
-
-                    cv2.imwrite(str(splitted_dir / f'{i:02d}_depth_vis.png'), cv2.cvtColor(colorize_depth(splitted_depth_maps[i], splitted_masks[i]), cv2.COLOR_RGB2BGR))
-
-                    cv2.imwrite(str(splitted_dir / f'{i:02d}_distance.exr'), splitted_distance_maps[i], [cv2.IMWRITE_EXR_TYPE, cv2.IMWRITE_EXR_TYPE_FLOAT])
-
-                    cv2.imwrite(str(splitted_dir / f'{i:02d}_distance_vis.png'), cv2.cvtColor(colorize_depth(splitted_distance_maps[i], splitted_masks[i]), cv2.COLOR_RGB2BGR))
-
-                    cv2.imwrite(str(splitted_dir / f'{i:02d}_points.exr'), splitted_points_maps[i], [cv2.IMWRITE_EXR_TYPE, cv2.IMWRITE_EXR_TYPE_FLOAT])
-
-                    if len(splitted_normal_maps) > i:
-
-                        cv2.imwrite(str(splitted_dir / f'{i:02d}_normal.png'), cv2.cvtColor(colorize_normal(splitted_normal_maps[i], splitted_masks[i]), cv2.COLOR_RGB2BGR))
-
-
-                    fov_xi, fov_yi = np.rad2deg(utils3d.np.intrinsics_to_fov(splitted_intrinsics[i]))
-
-                    cam_info = {
-
-                        'index': i,
-
-                        'image': f'{i:02d}.jpg',
-
-                        'fov_x': round(float(fov_xi), 2),
-
-                        'fov_y': round(float(fov_yi), 2),
-
-                        'intrinsics': splitted_intrinsics[i].tolist(),
-
-                        'extrinsics': splitted_extrinsics[i].tolist(),
-
-                    }
-
-                    cameras_meta.append(cam_info)
-
-                    with open(splitted_dir / f'{i:02d}_camera.json', 'w') as f:
-
-                        json.dump(cam_info, f, indent=2)
-
-
-                with open(splitted_dir / 'cameras.json', 'w') as f:
-
-                    json.dump({'views': cameras_meta}, f, indent=2)
-
-
-            t2 = time.time()
-            print(f"[Timing] Infer views: {t2 - t1:.3f}s")
-            # 3. Merge panoramic depth using sparse linear solver
-
-            merging_width, merging_height = min(1920, target_width), min(960, target_height)
-            panorama_depth, panorama_mask = merge_panorama_depth(
-                merging_width,
-                merging_height,
-                splitted_distance_maps,
-                splitted_masks,
-                splitted_extrinsics,
-                splitted_intrinsics,
-                device=device,
-                return_torch=(device.type == 'cuda')
-            )
-
-            t3 = time.time()
-            print(f"[Timing] Merge panorama: {t3 - t2:.3f}s")
-            # 4. Upscale back to EXACT original input image dimensions
-            is_torch = isinstance(panorama_depth, torch.Tensor)
+            # EXR flags: 32-bit float with compression bypass (instant disk writing)
+            exr_flags = [
+                cv2.IMWRITE_EXR_TYPE,
+                cv2.IMWRITE_EXR_TYPE_FLOAT,
+                getattr(cv2, 'IMWRITE_EXR_COMPRESSION', 49),
+                getattr(cv2, 'IMWRITE_EXR_COMPRESSION_NONE', getattr(cv2, 'IMWRITE_EXR_COMPRESSION_NO', 0))
+            ]
 
             if is_torch:
-                if panorama_depth.shape[:2] != (target_height, target_width):
-                    panorama_depth = F.interpolate(
-                        panorama_depth.unsqueeze(0).unsqueeze(0),
-                        size=(target_height, target_width),
-                        mode='bilinear',
-                        align_corners=False
-                    ).squeeze(0).squeeze(0)
-                    panorama_mask = F.interpolate(
-                        panorama_mask.float().unsqueeze(0).unsqueeze(0),
-                        size=(target_height, target_width),
-                        mode='nearest'
-                    ).squeeze(0).squeeze(0) > 0.5
+                normals, normals_mask = utils3d.pt.point_map_to_normal_map(points, panorama_mask)
+
+                dvis_p = save_path / 'depth_vis.png'
+                depth_vis_t = colorize_depth_torch(panorama_depth, mask=panorama_mask)
+                # Fast GPU RGB->BGR channel permute before DMA copy
+                cv2.imwrite(str(dvis_p), depth_vis_t[..., [2, 1, 0]].contiguous().cpu().numpy())
+                map_files['depth_vis.png'] = str(dvis_p.resolve())
+                del depth_vis_t
+
+                nvis_p = save_path / 'normal_vis.png'
+                normal_vis_t = colorize_normal_torch(normals, mask=normals_mask)
+                cv2.imwrite(str(nvis_p), normal_vis_t[..., [2, 1, 0]].contiguous().cpu().numpy())
+                map_files['normal_vis.png'] = str(nvis_p.resolve())
+                del normal_vis_t
+
+                dexr_p = save_path / 'depth.exr'
+                np_depth_exr = panorama_depth.detach().cpu().numpy().astype(np.float32)
+                cv2.imwrite(str(dexr_p), np_depth_exr, exr_flags)
+                map_files['depth.exr'] = str(dexr_p.resolve())
+
+                pexr_p = save_path / 'points.exr'
+                np_points_exr = points.detach().cpu().numpy().astype(np.float32)
+                cv2.imwrite(str(pexr_p), np_points_exr, exr_flags)
+                map_files['points.exr'] = str(pexr_p.resolve())
+
+                mask_p = save_path / 'mask.png'
+                np_mask = (panorama_mask.detach().cpu().numpy() * 255).astype(np.uint8)
+                cv2.imwrite(str(mask_p), np_mask)
+                map_files['mask.png'] = str(mask_p.resolve())
+
+                del normals, normals_mask
             else:
-                panorama_depth = panorama_depth.astype(np.float32)
-                if panorama_depth.shape[:2] != (target_height, target_width):
-                    panorama_depth = cv2.resize(panorama_depth, (target_width, target_height), interpolation=cv2.INTER_LINEAR)
-                    panorama_mask = cv2.resize(panorama_mask.astype(np.uint8), (target_width, target_height), interpolation=cv2.INTER_NEAREST) > 0
+                normals, normals_mask = utils3d.np.point_map_to_normal_map(points, panorama_mask)
 
-            # Compute 3D coordinate points only if requested for points.npy or visual maps
-            points = None
-            if save_points_npy or save_maps_:
-                if is_torch:
-                    directions = spherical_uv_to_directions_torch(target_height, target_width, device=device)
-                    points = panorama_depth.unsqueeze(-1) * directions
-                    del directions
-                else:
-                    uv = utils3d.np.uv_map(target_height, target_width)
-                    directions = spherical_uv_to_directions(uv)
-                    points = panorama_depth[:, :, None] * directions
+                dvis_p = save_path / 'depth_vis.png'
+                cv2.imwrite(str(dvis_p), cv2.cvtColor(colorize_depth(panorama_depth, mask=panorama_mask), cv2.COLOR_RGB2BGR))
+                map_files['depth_vis.png'] = str(dvis_p.resolve())
 
-            # Track generated file paths
-            npy_files = {}
-            map_files = {}
-            debug_files = {}
+                nvis_p = save_path / 'normal_vis.png'
+                cv2.imwrite(str(nvis_p), cv2.cvtColor(colorize_normal(normals, mask=normals_mask), cv2.COLOR_RGB2BGR))
+                map_files['normal_vis.png'] = str(nvis_p.resolve())
 
-            # Write primary depth.npy
-            if save_depth_npy:
-                depth_npy_p = save_path / 'depth.npy'
-                np_depth = panorama_depth.detach().cpu().numpy().astype(np.float32) if is_torch else panorama_depth.astype(np.float32)
-                np.save(str(depth_npy_p), np_depth)
-                npy_files['depth.npy'] = str(depth_npy_p.resolve())
+                dexr_p = save_path / 'depth.exr'
+                cv2.imwrite(str(dexr_p), panorama_depth, exr_flags)
+                map_files['depth.exr'] = str(dexr_p.resolve())
 
-            if save_points_npy:
-                points_npy_p = save_path / 'points.npy'
-                np_points = points.detach().cpu().numpy().astype(np.float32) if is_torch else points.astype(np.float32)
-                np.save(str(points_npy_p), np_points)
-                npy_files['points.npy'] = str(points_npy_p.resolve())
+                pexr_p = save_path / 'points.exr'
+                cv2.imwrite(str(pexr_p), points, exr_flags)
+                map_files['points.exr'] = str(pexr_p.resolve())
 
-            # Write optional visual maps
-            if save_maps_:
-                img_p = save_path / 'image.jpg'
-                cv2.imwrite(str(img_p), cv2.cvtColor(image, cv2.COLOR_RGB2BGR))
-                map_files['image.jpg'] = str(img_p.resolve())
+                mask_p = save_path / 'mask.png'
+                cv2.imwrite(str(mask_p), (panorama_mask * 255).astype(np.uint8))
+                map_files['mask.png'] = str(mask_p.resolve())
 
-                # EXR flags: 32-bit float with compression bypass (instant disk writing)
-                exr_flags = [
-                    cv2.IMWRITE_EXR_TYPE,
-                    cv2.IMWRITE_EXR_TYPE_FLOAT,
-                    getattr(cv2, 'IMWRITE_EXR_COMPRESSION', 49),
-                    getattr(cv2, 'IMWRITE_EXR_COMPRESSION_NONE', getattr(cv2, 'IMWRITE_EXR_COMPRESSION_NO', 0))
-                ]
+        if points is not None:
+            del points
 
-                if is_torch:
-                    normals, normals_mask = utils3d.pt.point_map_to_normal_map(points, panorama_mask)
+        if save_debug:
+            debug_files['debug_folder'] = str((save_path / 'splitted').resolve())
 
-                    dvis_p = save_path / 'depth_vis.png'
-                    depth_vis_t = colorize_depth_torch(panorama_depth, mask=panorama_mask)
-                    # Fast GPU RGB->BGR channel permute before DMA copy
-                    cv2.imwrite(str(dvis_p), depth_vis_t[..., [2, 1, 0]].contiguous().cpu().numpy())
-                    map_files['depth_vis.png'] = str(dvis_p.resolve())
-                    del depth_vis_t
+        # Write optional 3D Gaussian Splat directly on GPU
+        ply_files = {}
+        if save_ply:
+            if is_torch:
+                pts, cols, scs, qts = depth_to_spherical_gaussians_torch(
+                    depth=panorama_depth,
+                    rgb=image,
+                    mask=panorama_mask,
+                    stride=ply_stride,
+                    is_indoor=ply_is_indoor,
+                    global_scale=ply_scale,
+                    disc_thickness=ply_thickness,
+                    min_depth=ply_min_depth,
+                    max_depth=ply_max_depth,
+                    device=device
+                )
+            else:
+                pts, cols, scs, qts = depth_to_spherical_gaussians(
+                    panorama_depth,
+                    image,
+                    mask=panorama_mask,
+                    stride=ply_stride,
+                    is_indoor=ply_is_indoor,
+                    global_scale=ply_scale,
+                    disc_thickness=ply_thickness,
+                    min_depth=ply_min_depth,
+                    max_depth=ply_max_depth,
+                    device=device
+                )
+            splat_p = save_path / 'splat.ply'
+            save_gaussian_splat_ply(str(splat_p), pts, cols, scs, qts)
+            ply_files['splat.ply'] = str(splat_p.resolve())
+            del pts, cols, scs, qts
 
-                    nvis_p = save_path / 'normal_vis.png'
-                    normal_vis_t = colorize_normal_torch(normals, mask=normals_mask)
-                    cv2.imwrite(str(nvis_p), normal_vis_t[..., [2, 1, 0]].contiguous().cpu().numpy())
-                    map_files['normal_vis.png'] = str(nvis_p.resolve())
-                    del normal_vis_t
+        t4 = time.time()
+        print(f"[Timing] Upscale & Postprocess: {t4 - t3:.3f}s")
+        print(f"[Timing] TOTAL Image Processing: {t4 - run_start_time:.3f}s")
+        # Print detailed generated file paths in CLI
 
-                    dexr_p = save_path / 'depth.exr'
-                    np_depth_exr = panorama_depth.detach().cpu().numpy().astype(np.float32)
-                    cv2.imwrite(str(dexr_p), np_depth_exr, exr_flags)
-                    map_files['depth.exr'] = str(dexr_p.resolve())
+        print("\n" + "=" * 65)
 
-                    pexr_p = save_path / 'points.exr'
-                    np_points_exr = points.detach().cpu().numpy().astype(np.float32)
-                    cv2.imwrite(str(pexr_p), np_points_exr, exr_flags)
-                    map_files['points.exr'] = str(pexr_p.resolve())
+        print(f"📦 Artifacts Generated for: {image_path.name}")
 
-                    mask_p = save_path / 'mask.png'
-                    np_mask = (panorama_mask.detach().cpu().numpy() * 255).astype(np.uint8)
-                    cv2.imwrite(str(mask_p), np_mask)
-                    map_files['mask.png'] = str(mask_p.resolve())
+        print("=" * 65)
 
-                    del normals, normals_mask
-                else:
-                    normals, normals_mask = utils3d.np.point_map_to_normal_map(points, panorama_mask)
+        if npy_files:
 
-                    dvis_p = save_path / 'depth_vis.png'
-                    cv2.imwrite(str(dvis_p), cv2.cvtColor(colorize_depth(panorama_depth, mask=panorama_mask), cv2.COLOR_RGB2BGR))
-                    map_files['depth_vis.png'] = str(dvis_p.resolve())
+            print("NPY Files:")
 
-                    nvis_p = save_path / 'normal_vis.png'
-                    cv2.imwrite(str(nvis_p), cv2.cvtColor(colorize_normal(normals, mask=normals_mask), cv2.COLOR_RGB2BGR))
-                    map_files['normal_vis.png'] = str(nvis_p.resolve())
+            for k, v in npy_files.items():
 
-                    dexr_p = save_path / 'depth.exr'
-                    cv2.imwrite(str(dexr_p), panorama_depth, exr_flags)
-                    map_files['depth.exr'] = str(dexr_p.resolve())
+                print(f"  • {k:<18} : {v}")
 
-                    pexr_p = save_path / 'points.exr'
-                    cv2.imwrite(str(pexr_p), points, exr_flags)
-                    map_files['points.exr'] = str(pexr_p.resolve())
+        if map_files:
+            print("\nMaps Files:")
+            for k, v in map_files.items():
+                print(f"  • {k:<18} : {v}")
 
-                    mask_p = save_path / 'mask.png'
-                    cv2.imwrite(str(mask_p), (panorama_mask * 255).astype(np.uint8))
-                    map_files['mask.png'] = str(mask_p.resolve())
+        if ply_files:
+            print("\n3D Gaussian Splat Files:")
+            for k, v in ply_files.items():
+                print(f"  • {k:<18} : {v}")
 
-            if points is not None:
-                del points
+        if debug_files:
+            print("\nDebug Files (Splitted Views):")
+            for k, v in debug_files.items():
+                print(f"  • {k:<18} : {v}")
 
-            if save_debug:
-                debug_files['debug_folder'] = str((save_path / 'splitted').resolve())
-
-            # Write optional 3D Gaussian Splat directly on GPU
-            ply_files = {}
-            if save_ply:
-                if is_torch:
-                    pts, cols, scs, qts = depth_to_spherical_gaussians_torch(
-                        depth=panorama_depth,
-                        rgb=image,
-                        mask=panorama_mask,
-                        stride=ply_stride,
-                        is_indoor=ply_is_indoor,
-                        global_scale=ply_scale,
-                        disc_thickness=ply_thickness,
-                        min_depth=ply_min_depth,
-                        max_depth=ply_max_depth,
-                        device=device
-                    )
-                else:
-                    pts, cols, scs, qts = depth_to_spherical_gaussians(
-                        panorama_depth,
-                        image,
-                        mask=panorama_mask,
-                        stride=ply_stride,
-                        is_indoor=ply_is_indoor,
-                        global_scale=ply_scale,
-                        disc_thickness=ply_thickness,
-                        min_depth=ply_min_depth,
-                        max_depth=ply_max_depth,
-                        device=device
-                    )
-                splat_p = save_path / 'splat.ply'
-                save_gaussian_splat_ply(str(splat_p), pts, cols, scs, qts)
-                ply_files['splat.ply'] = str(splat_p.resolve())
-                del pts, cols, scs, qts
-
-            t4 = time.time()
-            print(f"[Timing] Upscale & Postprocess: {t4 - t3:.3f}s")
-            print(f"[Timing] TOTAL Image Processing: {t4 - run_start_time:.3f}s")
-            # Print detailed generated file paths in CLI
-
-            print("\n" + "=" * 65)
-
-            print(f"📦 Artifacts Generated for: {image_path.name}")
-
-            print("=" * 65)
-
-            if npy_files:
-
-                print("NPY Files:")
-
-                for k, v in npy_files.items():
-
-                    print(f"  • {k:<18} : {v}")
-
-            if map_files:
-                print("\nMaps Files:")
-                for k, v in map_files.items():
-                    print(f"  • {k:<18} : {v}")
-
-            if ply_files:
-                print("\n3D Gaussian Splat Files:")
-                for k, v in ply_files.items():
-                    print(f"  • {k:<18} : {v}")
-
-            if debug_files:
-                print("\nDebug Files (Splitted Views):")
-                for k, v in debug_files.items():
-                    print(f"  • {k:<18} : {v}")
-
-            print("=" * 65)
+        print("=" * 65)
 
 
     print(f"\n[MoGe CLI] Inference finished successfully! Output saved to: {output_path}")
